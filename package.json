@@ -12,10 +12,12 @@
     "dev_server_port": 3000
   },
   "engines": {
-    "node": ">=20 <25",
-    "npm": ">=9 <12"
+    "node": ">=20",
+    "npm": ">=9"
   },
   "scripts": {
+    "predeploy": "npm run build",
+    "deploy": "gh-pages -d dist",
     "build": "webpack --mode production",
     "build:dev": "webpack --mode development",
     "convert-to-single-host": "node convertToSingleHost.js",
@@ -25,12 +27,12 @@
     "prettier": "office-addin-lint prettier",
     "signin": "office-addin-dev-settings m365-account login",
     "signout": "office-addin-dev-settings m365-account logout",
-    "start": "office-addin-debugging start manifest.xml",
-    "stop": "office-addin-debugging stop manifest.xml",
+    "start": "office-addin-debugging start manifest.excel.xml desktop --no-debug",
+    "stop": "office-addin-debugging stop manifest.excel.xml",
     "test": "npm run test:unit && npm run test:e2e",
     "test:e2e": "mocha -r ts-node/register test/end-to-end/*.ts",
     "test:unit": "mocha -r ts-node/register test/unit/*.test.ts",
-    "validate": "office-addin-manifest validate manifest.xml",
+    "validate": "office-addin-manifest validate manifest.excel.xml",
     "watch": "webpack --mode development --watch"
   },
   "dependencies": {
@@ -59,6 +61,7 @@
     "eslint-plugin-office-addins": "^4.0.3",
     "eslint-plugin-react": "^7.28.0",
     "file-loader": "^6.2.0",
+    "gh-pages": "^6.3.0",
     "html-loader": "^5.0.0",
     "html-webpack-plugin": "^5.6.0",
     "less": "^4.2.0",
