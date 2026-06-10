@@ -6,7 +6,7 @@ const HtmlWebpackPlugin = require("html-webpack-plugin");
 const webpack = require("webpack");
 
 const urlDev = "https://localhost:3000/";
-const urlProd = "https://gabogit8140.github.io/audit-formula-addin/"; // Production: GitHub Pages
+const urlProd = "https://audit-formula-addin.web.app/"; // Production: Firebase Hosting
 
 async function getHttpsOptions() {
   const httpsOptions = await devCerts.getHttpsServerOptions();

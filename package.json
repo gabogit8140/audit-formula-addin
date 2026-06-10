@@ -17,7 +17,7 @@
   },
   "scripts": {
     "predeploy": "npm run build",
-    "deploy": "gh-pages -d dist",
+    "deploy": "firebase deploy --project audit-formula-addin --only hosting",
     "build": "webpack --mode production",
     "build:dev": "webpack --mode development",
     "convert-to-single-host": "node convertToSingleHost.js",
