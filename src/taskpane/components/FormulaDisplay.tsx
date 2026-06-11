@@ -57,7 +57,7 @@ export const FormulaDisplay: React.FC<FormulaDisplayProps> = ({
   return (
     <div className={styles.formulaDisplay}>
       {tokens.map((token, index) => {
-        if (token.type === "ref") {
+        if (token.type === "ref" || token.type === "name") {
           const isActive = index === activeIndex;
           return (
             <span

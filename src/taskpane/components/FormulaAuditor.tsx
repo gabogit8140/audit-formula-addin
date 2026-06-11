@@ -39,6 +39,7 @@ const FormulaAuditor: React.FC = () => {
     formulaTokens,
     activeIndex,
     activeTokenValue,
+    lambdaDetails,
     canMoveLeft,
     canMoveRight,
     auditActiveCell,
@@ -90,6 +91,7 @@ const FormulaAuditor: React.FC = () => {
           <ReferencePanel
             activeToken={activeToken}
             activeTokenValue={activeTokenValue}
+            lambdaDetails={lambdaDetails}
             canMoveLeft={canMoveLeft}
             canMoveRight={canMoveRight}
             onMoveLeft={moveLeft}

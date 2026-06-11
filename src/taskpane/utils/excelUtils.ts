@@ -22,11 +22,28 @@ export const navigateToRange = async (
   context: Excel.RequestContext,
   fullAddress: string
 ): Promise<Excel.Range> => {
-  const parsed = parseExcelAddress(fullAddress);
+  const hasHash = fullAddress.endsWith("#");
+  const addressWithoutHash = hasHash ? fullAddress.slice(0, -1) : fullAddress;
+
+  const parsed = parseExcelAddress(addressWithoutHash);
+  let baseRange: Excel.Range;
+
   if (parsed) {
     const sheet = context.workbook.worksheets.getItem(parsed.sheetName);
     sheet.activate();
-    return sheet.getRange(parsed.rangeAddress);
+    baseRange = sheet.getRange(parsed.rangeAddress);
+  } else {
+    baseRange = context.workbook.worksheets.getActiveWorksheet().getRange(addressWithoutHash);
   }
-  return context.workbook.worksheets.getActiveWorksheet().getRange(fullAddress);
+
+  if (hasHash) {
+    const spilledRange = baseRange.getSpillingToRangeOrNullObject();
+    spilledRange.load("isNullObject");
+    await context.sync();
+    if (!spilledRange.isNullObject) {
+      return spilledRange;
+    }
+  }
+
+  return baseRange;
 };
