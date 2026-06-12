@@ -2,8 +2,9 @@
 export const CELL_REF_REGEX = /((?:'[^']+'|[A-Za-z0-9_.]+)!)?\$?[A-Za-z]+\$?[0-9]+(:\$?[A-Za-z]+\$?[0-9]+)?(#)?/g;
 
 export interface FormulaToken {
-  type: "text" | "ref" | "name";
+  type: "text" | "ref" | "name" | "function";
   value: string;
+  children?: FormulaToken[];
 }
 
 /**
@@ -58,33 +59,123 @@ export const tokenizeDefinedNames = (
 };
 
 /**
- * Tokenizes an Excel formula string into text, cell-reference, and defined name segments.
- * Returns an array of tokens with `type` and `value`.
+ * Helper to find the matching closing parenthesis of a function call.
+ */
+const findMatchingClosingParen = (text: string, startIndex: number): number => {
+  let parenLevel = 0;
+  let inQuotes = false;
+
+  for (let idx = startIndex; idx < text.length; idx++) {
+    const char = text[idx];
+    if (char === '"') {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes) {
+      if (char === '(') {
+        parenLevel++;
+      } else if (char === ')') {
+        if (parenLevel === 0) {
+          return idx;
+        }
+        parenLevel--;
+      }
+    }
+  }
+  return -1;
+};
+
+/**
+ * Tokenizes a segment of text (not containing function calls) for cell references and defined names.
+ */
+const tokenizeSimpleSegment = (text: string, definedNames: string[]): FormulaToken[] => {
+  if (!text) return [];
+
+  const initialTokens: FormulaToken[] = [];
+  let lastIndex = 0;
+  const matches = Array.from(text.matchAll(CELL_REF_REGEX));
+
+  for (const match of matches) {
+    if (match.index! > lastIndex) {
+      initialTokens.push({ type: "text", value: text.substring(lastIndex, match.index) });
+    }
+    initialTokens.push({ type: "ref", value: match[0] });
+    lastIndex = match.index! + match[0].length;
+  }
+
+  if (lastIndex < text.length) {
+    initialTokens.push({ type: "text", value: text.substring(lastIndex) });
+  }
+
+  return tokenizeDefinedNames(initialTokens, definedNames);
+};
+
+/**
+ * Recursively parses a formula expression to build a hierarchical token tree.
+ */
+const parseExpression = (text: string, definedNames: string[]): FormulaToken[] => {
+  const tokens: FormulaToken[] = [];
+  let i = 0;
+
+  while (i < text.length) {
+    // 1. Check if a function starts at i
+    const funcMatch = text.substring(i).match(/^([A-Za-z0-9_.]+)\s*\(/);
+    if (funcMatch) {
+      const openParenIndex = i + funcMatch[0].length - 1; // index of "("
+      const closingParenIndex = findMatchingClosingParen(text, openParenIndex + 1);
+
+      if (closingParenIndex !== -1) {
+        const fullFuncString = text.substring(i, closingParenIndex + 1);
+        const funcBody = text.substring(openParenIndex + 1, closingParenIndex);
+
+        // Parse children recursively: function name + body + closing paren
+        const children: FormulaToken[] = [
+          { type: "text", value: text.substring(i, openParenIndex + 1) }, // e.g. "SUM("
+          ...parseExpression(funcBody, definedNames),
+          { type: "text", value: ")" }
+        ];
+
+        tokens.push({
+          type: "function",
+          value: fullFuncString,
+          children
+        });
+
+        i = closingParenIndex + 1;
+        continue;
+      }
+    }
+
+    // 2. Consume characters until next function call or end of string
+    let j = i;
+    while (j < text.length) {
+      const nextFuncMatch = text.substring(j).match(/^([A-Za-z0-9_.]+)\s*\(/);
+      if (nextFuncMatch && j > i) {
+        break; // found next function start
+      }
+      j++;
+    }
+
+    const textSegment = text.substring(i, j);
+    tokens.push(...tokenizeSimpleSegment(textSegment, definedNames));
+    i = j;
+  }
+
+  return tokens;
+};
+
+/**
+ * Tokenizes an Excel formula string into a hierarchical token tree.
+ * Supports nesting of function calls (like SUM) inside standard formulas.
  */
 export const tokenizeFormula = (formula: string, definedNames: string[] = []): FormulaToken[] => {
   if (!formula || !formula.startsWith("=")) {
     return [{ type: "text", value: formula || "" }];
   }
 
-  // 1. Initial tokenization for standard cell references
-  const initialTokens: FormulaToken[] = [];
-  let lastIndex = 0;
-  const matches = Array.from(formula.matchAll(CELL_REF_REGEX));
-
-  for (const match of matches) {
-    if (match.index! > lastIndex) {
-      initialTokens.push({ type: "text", value: formula.substring(lastIndex, match.index) });
-    }
-    initialTokens.push({ type: "ref", value: match[0] });
-    lastIndex = match.index! + match[0].length;
-  }
-
-  if (lastIndex < formula.length) {
-    initialTokens.push({ type: "text", value: formula.substring(lastIndex) });
-  }
-
-  // 2. Scan text tokens for defined names
-  return tokenizeDefinedNames(initialTokens, definedNames);
+  const expr = formula.substring(1); // remove leading "="
+  return [
+    { type: "text", value: "=" },
+    ...parseExpression(expr, definedNames)
+  ];
 };
 
 export interface LambdaExplanation {

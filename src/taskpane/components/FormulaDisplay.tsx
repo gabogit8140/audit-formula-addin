@@ -28,7 +28,7 @@ const useStyles = makeStyles({
   },
   activeRefToken: {
     backgroundColor: tokens.colorBrandBackgroundSelected,
-    color: tokens.colorNeutralForegroundInverted,
+    color: `${tokens.colorNeutralForegroundInverted} !important`,
     borderRadius: "4px",
     padding: "4px 6px",
     margin: "0",
@@ -36,43 +36,66 @@ const useStyles = makeStyles({
     cursor: "pointer",
     WebkitBoxDecorationBreak: "clone",
     boxDecorationBreak: "clone",
+    // Ensure all nested children inherit the active color and drop underlines when parent is active
+    "& span": {
+      color: "inherit !important",
+      textDecorationLine: "none !important",
+    },
   },
 });
 
 interface FormulaDisplayProps {
   tokens: FormulaToken[];
-  activeIndex: number;
-  onSelectToken: (index: number) => void;
+  activeToken: FormulaToken | null;
+  onSelectToken: (token: FormulaToken) => void;
   onDrillDown: (ref: string) => void;
 }
 
 export const FormulaDisplay: React.FC<FormulaDisplayProps> = ({
   tokens,
-  activeIndex,
+  activeToken,
   onSelectToken,
   onDrillDown,
 }) => {
   const styles = useStyles();
 
+  const renderToken = (token: FormulaToken, keyIndex: number): React.ReactNode => {
+    if (token.type === "ref" || token.type === "name" || token.type === "function") {
+      const isActive = token === activeToken;
+
+      const handleClick = (e: React.MouseEvent) => {
+        e.stopPropagation(); // Prevent parent functions from catching this click
+        onSelectToken(token);
+      };
+
+      const handleDoubleClick = (e: React.MouseEvent) => {
+        e.stopPropagation();
+        onDrillDown(token.value);
+      };
+
+      return (
+        <span
+          key={keyIndex}
+          className={isActive ? styles.activeRefToken : styles.refToken}
+          onClick={handleClick}
+          onDoubleClick={handleDoubleClick}
+          title={
+            token.type === "function"
+              ? "Click to evaluate function, double-click to drill down"
+              : "Double-click to drill down"
+          }
+        >
+          {token.children ? token.children.map((child, idx) => renderToken(child, idx)) : token.value}
+        </span>
+      );
+    }
+
+    return <span key={keyIndex}>{token.value}</span>;
+  };
+
   return (
     <div className={styles.formulaDisplay}>
-      {tokens.map((token, index) => {
-        if (token.type === "ref" || token.type === "name") {
-          const isActive = index === activeIndex;
-          return (
-            <span
-              key={index}
-              className={isActive ? styles.activeRefToken : styles.refToken}
-              onClick={() => onSelectToken(index)}
-              onDoubleClick={() => onDrillDown(token.value)}
-              title="Double-click to drill down"
-            >
-              {token.value}
-            </span>
-          );
-        }
-        return <span key={index}>{token.value}</span>;
-      })}
+      {tokens.map((token, index) => renderToken(token, index))}
     </div>
   );
 };

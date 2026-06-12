@@ -1,7 +1,7 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import { tokenizeFormula, FormulaToken, parseLambdaFormula } from "../utils/formulaParser";
 import { formatNumber } from "../utils/formatNumber";
-import { navigateToRange } from "../utils/excelUtils";
+import { navigateToRange, parseAndCleanExcelAddress, parseExcelAddress, isCellReference } from "../utils/excelUtils";
 
 export interface CellContext {
   address: string;
@@ -17,27 +17,13 @@ export interface LambdaDetails {
   explanation: string;
 }
 
-interface BorderFormat {
-  style: string;
-  color: string;
-  weight: string;
-}
-
-interface SavedBorders {
-  address: string;
-  borders: {
-    EdgeTop?: BorderFormat;
-    EdgeBottom?: BorderFormat;
-    EdgeLeft?: BorderFormat;
-    EdgeRight?: BorderFormat;
-  };
-}
-
 export interface FormulaAuditorState {
   allCells: CellContext[];
   currentCell: CellContext | null;
   formulaTokens: FormulaToken[];
+  selectableTokens: FormulaToken[];
   activeIndex: number;
+  activeToken: FormulaToken | null;
   activeTokenValue: string | null;
   lambdaDetails: LambdaDetails | null;
   canMoveLeft: boolean;
@@ -49,7 +35,7 @@ export interface FormulaAuditorState {
   selectCurrentCell: () => Promise<void>;
   moveLeft: () => void;
   moveRight: () => void;
-  setActiveIndex: (index: number) => void;
+  setActiveToken: (token: FormulaToken) => void;
 }
 
 /**
@@ -87,15 +73,27 @@ const fetchDefinedNames = async (context: Excel.RequestContext): Promise<string[
  * Resolves a full Excel address without activating the worksheet (useful for background formatting).
  */
 const getRangeWithoutActivation = (context: Excel.RequestContext, fullAddress: string): Excel.Range => {
-  const hasHash = fullAddress.endsWith("#");
-  const addressWithoutHash = hasHash ? fullAddress.slice(0, -1) : fullAddress;
-  const match = addressWithoutHash.match(/^(?:'([^']+)'|([^!]+))!(.+)$/);
-  if (match) {
-    const sheetName = match[1] ?? match[2];
-    const rangeAddress = match[3];
-    return context.workbook.worksheets.getItem(sheetName).getRange(rangeAddress);
+  const { sheetName, cleanRangeAddress } = parseAndCleanExcelAddress(fullAddress);
+  if (sheetName) {
+    return context.workbook.worksheets.getItem(sheetName).getRange(cleanRangeAddress);
   }
-  return context.workbook.worksheets.getActiveWorksheet().getRange(addressWithoutHash);
+  return context.workbook.worksheets.getActiveWorksheet().getRange(cleanRangeAddress);
+};
+
+const flattenSelectable = (tokens: FormulaToken[]): FormulaToken[] => {
+  const result: FormulaToken[] = [];
+  const traverse = (tList: FormulaToken[]) => {
+    for (const t of tList) {
+      if (t.type === "ref" || t.type === "name" || t.type === "function") {
+        result.push(t);
+      }
+      if (t.children) {
+        traverse(t.children);
+      }
+    }
+  };
+  traverse(tokens);
+  return result;
 };
 
 export const useFormulaAuditor = (): FormulaAuditorState => {
@@ -103,84 +101,87 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
   const currentCell = allCells.length > 0 ? allCells[allCells.length - 1] : null;
 
   const [formulaTokens, setFormulaTokens] = useState<FormulaToken[]>([]);
+  const [selectableTokens, setSelectableTokens] = useState<FormulaToken[]>([]);
   const [activeIndex, setActiveIndex] = useState<number>(-1);
   const [activeTokenValue, setActiveTokenValue] = useState<string | null>(null);
   const [lambdaDetails, setLambdaDetails] = useState<LambdaDetails | null>(null);
   const [definedNames, setDefinedNames] = useState<string[]>([]);
 
-  const activeHighlightRef = useRef<SavedBorders | null>(null);
-
-  const clearActiveHighlight = async () => {
-    const saved = activeHighlightRef.current;
-    if (!saved) return;
-    activeHighlightRef.current = null;
-    try {
-      await Excel.run(async (context) => {
-        const range = getRangeWithoutActivation(context, saved.address);
-        const edges: Excel.BorderIndex[] = [
-          Excel.BorderIndex.edgeTop,
-          Excel.BorderIndex.edgeBottom,
-          Excel.BorderIndex.edgeLeft,
-          Excel.BorderIndex.edgeRight
-        ];
-        edges.forEach((edge) => {
-          const borderFormat = saved.borders[edge];
-          if (borderFormat) {
-            const border = range.format.borders.getItem(edge);
-            border.style = borderFormat.style;
-            border.color = borderFormat.color;
-            border.weight = borderFormat.weight;
-          }
-        });
-        await context.sync();
-      });
-    } catch (e) {
-      console.error("Error clearing highlight for", saved.address, e);
-    }
-  };
-
   const parseFormula = (formula: string, nameList: string[] = definedNames) => {
-    const tokens = tokenizeFormula(formula, nameList);
-    setFormulaTokens(tokens);
-    setActiveIndex(tokens.findIndex((t) => t.type === "ref" || t.type === "name"));
+    const tree = tokenizeFormula(formula, nameList);
+    setFormulaTokens(tree);
+    const flat = flattenSelectable(tree);
+    setSelectableTokens(flat);
+    setActiveIndex(flat.length > 0 ? 0 : -1);
   };
 
   useEffect(() => {
-    const token = activeIndex >= 0 ? formulaTokens[activeIndex] : null;
-    if (token && (token.type === "ref" || token.type === "name")) {
-      evaluateToken(token.value);
+    const token = activeIndex >= 0 ? selectableTokens[activeIndex] : null;
+    if (token) {
+      evaluateToken(token);
     } else {
       setActiveTokenValue(null);
       setLambdaDetails(null);
-      clearActiveHighlight();
     }
-  }, [activeIndex, formulaTokens]);
+  }, [activeIndex, selectableTokens]);
 
-  useEffect(() => {
-    return () => {
-      // Revert highlight on unmount
-      clearActiveHighlight();
-    };
-  }, []);
-
-  const evaluateToken = async (ref: string) => {
+  const evaluateToken = async (token: FormulaToken) => {
     try {
-      await clearActiveHighlight();
+      // 1. Evaluate function expressions using temporary override on the audited cell
+      if (token.type === "function") {
+        setLambdaDetails(null);
+        if (currentCell && !currentCell.address.startsWith("Name: ")) {
+          await Excel.run(async (context) => {
+            const range = getRangeWithoutActivation(context, currentCell.address);
+            range.load("formulas");
+            await context.sync();
+
+            const originalFormula = range.formulas[0][0];
+            try {
+              range.formulas = [["=" + token.value]];
+              range.load("values");
+              await context.sync();
+
+              const val = range.values[0][0];
+              setActiveTokenValue(formatNumber(val));
+            } catch (err) {
+              const errorMsg = err instanceof Error ? err.message : String(err);
+              setActiveTokenValue(`Error evaluating: ${errorMsg}`);
+            } finally {
+              range.formulas = [[originalFormula]];
+              await context.sync();
+            }
+          });
+        } else {
+          setActiveTokenValue("Cannot evaluate in virtual context");
+        }
+        return;
+      }
+
+      const ref = token.value;
       await Excel.run(async (context) => {
         try {
-          // Check if this ref is a defined name first (workbook or sheet scoped)
-          let namedItem = context.workbook.names.getItemOrNullObject(ref);
-          namedItem.load("formula, value, isNullObject");
-          await context.sync();
+          let isName = false;
+          let namedItem: Excel.NamedItem | null = null;
 
-          if (namedItem.isNullObject) {
-            const activeSheet = context.workbook.worksheets.getActiveWorksheet();
-            namedItem = activeSheet.names.getItemOrNullObject(ref);
+          if (!isCellReference(ref)) {
+            namedItem = context.workbook.names.getItemOrNullObject(ref);
             namedItem.load("formula, value, isNullObject");
             await context.sync();
+
+            if (namedItem.isNullObject) {
+              const activeSheet = context.workbook.worksheets.getActiveWorksheet();
+              namedItem = activeSheet.names.getItemOrNullObject(ref);
+              namedItem.load("formula, value, isNullObject");
+              await context.sync();
+            }
+
+            if (!namedItem.isNullObject) {
+              isName = true;
+            }
           }
 
-          if (!namedItem.isNullObject) {
+          if (isName && namedItem) {
             if (namedItem.formula.toLowerCase().includes("lambda")) {
               setActiveTokenValue(`[Lambda Function]`);
               const parsed = parseLambdaFormula(namedItem.formula);
@@ -202,42 +203,10 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
                 range.load("address, values");
                 await context.sync();
                 if (!range.isNullObject) {
-                  // Highlight named range
+                  // Highlight named range via Excel native selection only
                   const finalRange = await navigateToRange(context, range.address);
                   finalRange.select();
-
-                  const edges: Excel.BorderIndex[] = [
-                    Excel.BorderIndex.edgeTop,
-                    Excel.BorderIndex.edgeBottom,
-                    Excel.BorderIndex.edgeLeft,
-                    Excel.BorderIndex.edgeRight
-                  ];
-                  for (const edge of edges) {
-                    finalRange.format.borders.getItem(edge).load("style, color, weight");
-                  }
                   await context.sync();
-
-                  const saved: SavedBorders = {
-                    address: finalRange.address,
-                    borders: {}
-                  };
-                  edges.forEach((edge) => {
-                    const border = finalRange.format.borders.getItem(edge);
-                    saved.borders[edge] = {
-                      style: border.style,
-                      color: border.color,
-                      weight: border.weight
-                    };
-                  });
-                  activeHighlightRef.current = saved;
-
-                  const rainbowColors = ["#FF3B30", "#34C759", "#007AFF", "#AF52DE"];
-                  edges.forEach((edge, index) => {
-                    const border = finalRange.format.borders.getItem(edge);
-                    border.style = "Continuous";
-                    border.color = rainbowColors[index];
-                    border.weight = "Thick";
-                  });
 
                   const vals = finalRange.values;
                   if (vals.length === 1 && vals[0].length === 1) {
@@ -256,44 +225,13 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
             return;
           }
 
-          // Fallback to standard range navigation (which supports spilling #)
+          // Fallback to standard range navigation (selects the range natively in Excel)
           setLambdaDetails(null);
-          const range = await navigateToRange(context, ref);
+          const currentSheetName = currentCell ? parseExcelAddress(currentCell.address)?.sheetName : undefined;
+          const range = await navigateToRange(context, ref, currentSheetName);
           range.select();
-
-          const edges: Excel.BorderIndex[] = [
-            Excel.BorderIndex.edgeTop,
-            Excel.BorderIndex.edgeBottom,
-            Excel.BorderIndex.edgeLeft,
-            Excel.BorderIndex.edgeRight
-          ];
-          for (const edge of edges) {
-            range.format.borders.getItem(edge).load("style, color, weight");
-          }
-          range.load("values");
+          range.load("address, values");
           await context.sync();
-
-          const saved: SavedBorders = {
-            address: range.address,
-            borders: {}
-          };
-          edges.forEach((edge) => {
-            const border = range.format.borders.getItem(edge);
-            saved.borders[edge] = {
-              style: border.style,
-              color: border.color,
-              weight: border.weight
-            };
-          });
-          activeHighlightRef.current = saved;
-
-          const rainbowColors = ["#FF3B30", "#34C759", "#007AFF", "#AF52DE"];
-          edges.forEach((edge, index) => {
-            const border = range.format.borders.getItem(edge);
-            border.style = "Continuous";
-            border.color = rainbowColors[index];
-            border.weight = "Thick";
-          });
 
           const vals = range.values;
           if (vals.length === 1 && vals[0].length === 1) {
@@ -303,7 +241,8 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
           }
           await context.sync();
         } catch (e) {
-          setActiveTokenValue(`[Invalid Range: ${ref}]`);
+          const errorMsg = e instanceof Error ? e.message : String(e);
+          setActiveTokenValue(`[Invalid Range: ${ref}] (${errorMsg})`);
           setLambdaDetails(null);
         }
       });
@@ -315,7 +254,6 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
 
   const auditActiveCell = async () => {
     try {
-      await clearActiveHighlight();
       setLambdaDetails(null);
       await Excel.run(async (context) => {
         const range = context.workbook.getActiveCell();
@@ -349,25 +287,32 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
 
   const drillDown = async (ref: string) => {
     try {
-      await clearActiveHighlight();
       setLambdaDetails(null);
       await Excel.run(async (context) => {
         const nameList = await fetchDefinedNames(context);
         setDefinedNames(nameList);
 
-        // Check if ref is a defined name (workbook or worksheet scoped)
-        let namedItem = context.workbook.names.getItemOrNullObject(ref);
-        namedItem.load("formula, isNullObject");
-        await context.sync();
+        let isName = false;
+        let namedItem: Excel.NamedItem | null = null;
 
-        if (namedItem.isNullObject) {
-          const activeSheet = context.workbook.worksheets.getActiveWorksheet();
-          namedItem = activeSheet.names.getItemOrNullObject(ref);
+        if (!isCellReference(ref)) {
+          namedItem = context.workbook.names.getItemOrNullObject(ref);
           namedItem.load("formula, isNullObject");
           await context.sync();
+
+          if (namedItem.isNullObject) {
+            const activeSheet = context.workbook.worksheets.getActiveWorksheet();
+            namedItem = activeSheet.names.getItemOrNullObject(ref);
+            namedItem.load("formula, isNullObject");
+            await context.sync();
+          }
+
+          if (!namedItem.isNullObject) {
+            isName = true;
+          }
         }
 
-        if (!namedItem.isNullObject) {
+        if (isName && namedItem) {
           let isRange = false;
           let rangeAddress = "";
           try {
@@ -408,7 +353,8 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
         }
 
         // Standard range navigation (which supports spilling #)
-        const range = await navigateToRange(context, ref);
+        const currentSheetName = currentCell ? parseExcelAddress(currentCell.address)?.sheetName : undefined;
+        const range = await navigateToRange(context, ref, currentSheetName);
         range.select();
         range.load("address, formulas, values");
         await context.sync();
@@ -430,7 +376,6 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
     const targetCell = allCells[index];
     if (!targetCell) return;
     try {
-      await clearActiveHighlight();
       setLambdaDetails(null);
       await Excel.run(async (context) => {
         const nameList = await fetchDefinedNames(context);
@@ -471,28 +416,29 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
   };
 
   const moveLeft = () => {
-    let newIndex = activeIndex - 1;
-    while (newIndex >= 0 && formulaTokens[newIndex].type !== "ref" && formulaTokens[newIndex].type !== "name") newIndex--;
-    if (newIndex >= 0) setActiveIndex(newIndex);
+    if (activeIndex > 0) {
+      setActiveIndex(activeIndex - 1);
+    }
   };
 
   const moveRight = () => {
-    let newIndex = activeIndex + 1;
-    while (newIndex < formulaTokens.length && formulaTokens[newIndex].type !== "ref" && formulaTokens[newIndex].type !== "name") newIndex++;
-    if (newIndex < formulaTokens.length) setActiveIndex(newIndex);
+    if (activeIndex < selectableTokens.length - 1) {
+      setActiveIndex(activeIndex + 1);
+    }
   };
 
-  const refIndices = formulaTokens
-    .map((t, idx) => (t.type === "ref" || t.type === "name" ? idx : -1))
-    .filter((idx) => idx !== -1);
-  const canMoveLeft = activeIndex > (refIndices[0] ?? -1);
-  const canMoveRight = activeIndex >= 0 && activeIndex < (refIndices[refIndices.length - 1] ?? -1);
+  const canMoveLeft = activeIndex > 0;
+  const canMoveRight = activeIndex >= 0 && activeIndex < selectableTokens.length - 1;
+
+  const activeToken = activeIndex >= 0 ? selectableTokens[activeIndex] : null;
 
   return {
     allCells,
     currentCell,
     formulaTokens,
+    selectableTokens,
     activeIndex,
+    activeToken,
     activeTokenValue,
     lambdaDetails,
     canMoveLeft,
@@ -504,6 +450,11 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
     selectCurrentCell,
     moveLeft,
     moveRight,
-    setActiveIndex,
+    setActiveToken: (token: FormulaToken) => {
+      const idx = selectableTokens.indexOf(token);
+      if (idx >= 0) {
+        setActiveIndex(idx);
+      }
+    },
   };
 };

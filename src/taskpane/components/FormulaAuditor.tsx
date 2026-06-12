@@ -37,7 +37,7 @@ const FormulaAuditor: React.FC = () => {
     allCells,
     currentCell,
     formulaTokens,
-    activeIndex,
+    activeToken,
     activeTokenValue,
     lambdaDetails,
     canMoveLeft,
@@ -49,10 +49,8 @@ const FormulaAuditor: React.FC = () => {
     selectCurrentCell,
     moveLeft,
     moveRight,
-    setActiveIndex,
+    setActiveToken,
   } = useFormulaAuditor();
-
-  const activeToken = activeIndex >= 0 ? formulaTokens[activeIndex] : null;
 
   return (
     <div className={styles.container}>
@@ -83,8 +81,8 @@ const FormulaAuditor: React.FC = () => {
 
           <FormulaDisplay
             tokens={formulaTokens}
-            activeIndex={activeIndex}
-            onSelectToken={setActiveIndex}
+            activeToken={activeToken}
+            onSelectToken={setActiveToken}
             onDrillDown={drillDown}
           />
 

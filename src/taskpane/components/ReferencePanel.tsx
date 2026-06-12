@@ -167,6 +167,7 @@ Formula: ${lambdaDetails.formula}`,
           icon={<ArrowDownRegular />}
           appearance="primary"
           onClick={() => onDrillDown(activeToken.value)}
+          disabled={activeToken.type === "function"}
           size="small"
         >
           Drill Down
