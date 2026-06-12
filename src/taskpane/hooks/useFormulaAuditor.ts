@@ -1,7 +1,8 @@
 import { useState, useEffect } from "react";
 import { tokenizeFormula, FormulaToken, parseLambdaFormula } from "../utils/formulaParser";
 import { formatNumber } from "../utils/formatNumber";
-import { navigateToRange, parseAndCleanExcelAddress, parseExcelAddress, isCellReference } from "../utils/excelUtils";
+import { navigateToRange, parseAndCleanExcelAddress, parseExcelAddress, isCellReference, fetchDefinedNames, getRangeWithoutActivation, getCellsInRange } from "../utils/excelUtils";
+import { useFormulaEditor } from "./useFormulaEditor";
 
 export interface CellContext {
   address: string;
@@ -36,49 +37,25 @@ export interface FormulaAuditorState {
   moveLeft: () => void;
   moveRight: () => void;
   setActiveToken: (token: FormulaToken) => void;
+
+  activeTarget: CellContext | null;
+  rangeCells: string[];
+  selectTargetCell: (address: string) => Promise<void>;
+
+  // Editing functionality
+  isEditing: boolean;
+  editedFormula: string;
+  cursorPosition: { start: number; end: number };
+  previewValue: string | null;
+  previewStatus: "idle" | "evaluating" | "success" | "error";
+  previewError: string | null;
+  textareaRef: React.RefObject<HTMLTextAreaElement>;
+  startEditing: () => void;
+  cancelEditing: () => void;
+  updateEditedFormula: (formula: string) => void;
+  setCursorPosition: (pos: { start: number; end: number }) => void;
+  validateChange: () => Promise<void>;
 }
-
-/**
- * Helper to fetch both workbook-scoped and active-sheet-scoped defined names from Excel.
- */
-const fetchDefinedNames = async (context: Excel.RequestContext): Promise<string[]> => {
-  const nameList: string[] = [];
-  try {
-    const workbookNames = context.workbook.names;
-    workbookNames.load("items/name");
-
-    const activeSheet = context.workbook.worksheets.getActiveWorksheet();
-    const sheetNames = activeSheet.names;
-    sheetNames.load("items/name");
-
-    await context.sync();
-
-    for (const item of workbookNames.items) {
-      if (!nameList.includes(item.name)) {
-        nameList.push(item.name);
-      }
-    }
-    for (const item of sheetNames.items) {
-      if (!nameList.includes(item.name)) {
-        nameList.push(item.name);
-      }
-    }
-  } catch (e) {
-    console.error("Error fetching defined names:", e);
-  }
-  return nameList;
-};
-
-/**
- * Resolves a full Excel address without activating the worksheet (useful for background formatting).
- */
-const getRangeWithoutActivation = (context: Excel.RequestContext, fullAddress: string): Excel.Range => {
-  const { sheetName, cleanRangeAddress } = parseAndCleanExcelAddress(fullAddress);
-  if (sheetName) {
-    return context.workbook.worksheets.getItem(sheetName).getRange(cleanRangeAddress);
-  }
-  return context.workbook.worksheets.getActiveWorksheet().getRange(cleanRangeAddress);
-};
 
 const flattenSelectable = (tokens: FormulaToken[]): FormulaToken[] => {
   const result: FormulaToken[] = [];
@@ -98,7 +75,11 @@ const flattenSelectable = (tokens: FormulaToken[]): FormulaToken[] => {
 
 export const useFormulaAuditor = (): FormulaAuditorState => {
   const [allCells, setAllCells] = useState<CellContext[]>([]);
+  const [activeTarget, setActiveTarget] = useState<CellContext | null>(null);
+  const [rangeCells, setRangeCells] = useState<string[]>([]);
+
   const currentCell = allCells.length > 0 ? allCells[allCells.length - 1] : null;
+  const effectiveCell = activeTarget || currentCell;
 
   const [formulaTokens, setFormulaTokens] = useState<FormulaToken[]>([]);
   const [selectableTokens, setSelectableTokens] = useState<FormulaToken[]>([]);
@@ -107,6 +88,63 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
   const [lambdaDetails, setLambdaDetails] = useState<LambdaDetails | null>(null);
   const [definedNames, setDefinedNames] = useState<string[]>([]);
 
+  // Editing functionality delegated to a modular hook
+  const onValidateSuccess = async (newFormula: string, newValue: any) => {
+    if (!currentCell) return;
+
+    if (currentCell.address.startsWith("Name: ")) {
+      const newCellInfo: CellContext = {
+        address: currentCell.address,
+        formula: newFormula,
+        value: newValue,
+      };
+      setAllCells((prev) => {
+        const updated = [...prev];
+        updated[updated.length - 1] = newCellInfo;
+        return updated;
+      });
+      setActiveTarget(null);
+      return;
+    }
+
+    try {
+      await Excel.run(async (context) => {
+        const fullRange = getRangeWithoutActivation(context, currentCell.address);
+        fullRange.load("formulas, values");
+        await context.sync();
+
+        const newCellInfo: CellContext = {
+          address: currentCell.address,
+          formula: String(fullRange.formulas[0][0] || ""),
+          value: fullRange.values[0][0],
+        };
+
+        setAllCells((prev) => {
+          const updated = [...prev];
+          updated[updated.length - 1] = newCellInfo;
+          return updated;
+        });
+
+        if (activeTarget) {
+          const targetRange = getRangeWithoutActivation(context, activeTarget.address);
+          targetRange.load("formulas, values");
+          await context.sync();
+
+          const updatedTarget: CellContext = {
+            address: activeTarget.address,
+            formula: String(targetRange.formulas[0][0] || ""),
+            value: targetRange.values[0][0],
+          };
+          setActiveTarget(updatedTarget);
+        }
+      });
+    } catch (e) {
+      console.error("onValidateSuccess error:", e);
+    }
+  };
+
+  const editor = useFormulaEditor(effectiveCell, onValidateSuccess);
+
   const parseFormula = (formula: string, nameList: string[] = definedNames) => {
     const tree = tokenizeFormula(formula, nameList);
     setFormulaTokens(tree);
@@ -114,6 +152,24 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
     setSelectableTokens(flat);
     setActiveIndex(flat.length > 0 ? 0 : -1);
   };
+
+  useEffect(() => {
+    if (effectiveCell) {
+      parseFormula(effectiveCell.formula, definedNames);
+    } else {
+      setFormulaTokens([]);
+      setSelectableTokens([]);
+      setActiveIndex(-1);
+    }
+  }, [effectiveCell?.address, effectiveCell?.formula, definedNames]);
+
+  useEffect(() => {
+    if (currentCell) {
+      setRangeCells(getCellsInRange(currentCell.address));
+    } else {
+      setRangeCells([]);
+    }
+  }, [currentCell?.address]);
 
   useEffect(() => {
     const token = activeIndex >= 0 ? selectableTokens[activeIndex] : null;
@@ -130,9 +186,10 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
       // 1. Evaluate function expressions using temporary override on the audited cell
       if (token.type === "function") {
         setLambdaDetails(null);
-        if (currentCell && !currentCell.address.startsWith("Name: ")) {
+        if (effectiveCell && !effectiveCell.address.startsWith("Name: ")) {
           await Excel.run(async (context) => {
-            const range = getRangeWithoutActivation(context, currentCell.address);
+            const fullRange = getRangeWithoutActivation(context, effectiveCell.address);
+            const range = fullRange.getCell(0, 0);
             range.load("formulas");
             await context.sync();
 
@@ -227,7 +284,7 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
 
           // Fallback to standard range navigation (selects the range natively in Excel)
           setLambdaDetails(null);
-          const currentSheetName = currentCell ? parseExcelAddress(currentCell.address)?.sheetName : undefined;
+          const currentSheetName = effectiveCell ? parseExcelAddress(effectiveCell.address)?.sheetName : undefined;
           const range = await navigateToRange(context, ref, currentSheetName);
           range.select();
           range.load("address, values");
@@ -274,11 +331,18 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
 
         const cellInfo: CellContext = {
           address: targetRange.address,
-          formula: targetRange.formulas[0][0],
+          formula: String(targetRange.formulas[0][0] || ""),
           value: targetRange.values[0][0],
         };
+
+        const targetInfo: CellContext = {
+          address: range.address,
+          formula: String(range.formulas[0][0] || ""),
+          value: range.values[0][0],
+        };
+
         setAllCells([cellInfo]);
-        parseFormula(cellInfo.formula, nameList);
+        setActiveTarget(targetInfo);
       });
     } catch (error) {
       console.error("auditActiveCell error:", error);
@@ -330,15 +394,32 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
           if (isRange) {
             const range = await navigateToRange(context, rangeAddress);
             range.select();
+            const parentRange = range.getSpillParentOrNullObject();
+            parentRange.load("address, formulas, values, isNullObject");
+
+            // Get top left cell of range
+            const topLeft = range.getCell(0, 0);
+            topLeft.load("address, formulas, values");
             range.load("address, formulas, values");
             await context.sync();
+
+            let targetRange = range;
+            if (!parentRange.isNullObject) {
+              targetRange = parentRange;
+            }
+
             const cellInfo: CellContext = {
-              address: range.address,
-              formula: range.formulas[0][0],
-              value: range.values[0][0],
+              address: targetRange.address,
+              formula: String(targetRange.formulas[0][0] || ""),
+              value: targetRange.values[0][0],
+            };
+            const targetInfo: CellContext = {
+              address: topLeft.address,
+              formula: String(topLeft.formulas[0][0] || ""),
+              value: topLeft.values[0][0],
             };
             setAllCells((prev) => [...prev, cellInfo]);
-            parseFormula(cellInfo.formula, nameList);
+            setActiveTarget(targetInfo);
           } else {
             // Virtual context for lambda / formula
             const cellInfo: CellContext = {
@@ -347,25 +428,41 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
               value: `[Lambda Function]`,
             };
             setAllCells((prev) => [...prev, cellInfo]);
-            parseFormula(cellInfo.formula, nameList);
+            setActiveTarget(null);
           }
           return;
         }
 
         // Standard range navigation (which supports spilling #)
-        const currentSheetName = currentCell ? parseExcelAddress(currentCell.address)?.sheetName : undefined;
+        const currentSheetName = effectiveCell ? parseExcelAddress(effectiveCell.address)?.sheetName : undefined;
         const range = await navigateToRange(context, ref, currentSheetName);
         range.select();
+
+        const parentRange = range.getSpillParentOrNullObject();
+        parentRange.load("address, formulas, values, isNullObject");
+
+        const topLeft = range.getCell(0, 0);
+        topLeft.load("address, formulas, values");
         range.load("address, formulas, values");
         await context.sync();
 
+        let targetRange = range;
+        if (!parentRange.isNullObject) {
+          targetRange = parentRange;
+        }
+
         const cellInfo: CellContext = {
-          address: range.address,
-          formula: range.formulas[0][0],
-          value: range.values[0][0],
+          address: targetRange.address,
+          formula: String(targetRange.formulas[0][0] || ""),
+          value: targetRange.values[0][0],
+        };
+        const targetInfo: CellContext = {
+          address: topLeft.address,
+          formula: String(topLeft.formulas[0][0] || ""),
+          value: topLeft.values[0][0],
         };
         setAllCells((prev) => [...prev, cellInfo]);
-        parseFormula(cellInfo.formula, nameList);
+        setActiveTarget(targetInfo);
       });
     } catch (error) {
       console.error("drillDown error:", error);
@@ -382,14 +479,22 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
         setDefinedNames(nameList);
 
         if (targetCell.address.startsWith("Name: ")) {
-          // Virtual cell, no Excel selection
+          setActiveTarget(null);
         } else {
           const range = await navigateToRange(context, targetCell.address);
           range.select();
+
+          const topLeft = range.getCell(0, 0);
+          topLeft.load("address, formulas, values");
           await context.sync();
+
+          setActiveTarget({
+            address: topLeft.address,
+            formula: String(topLeft.formulas[0][0] || ""),
+            value: topLeft.values[0][0],
+          });
         }
         setAllCells((prev) => prev.slice(0, index + 1));
-        parseFormula(targetCell.formula, nameList);
       });
     } catch (error) {
       console.error("jumpToIndex error:", error);
@@ -402,11 +507,11 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
   };
 
   const selectCurrentCell = async () => {
-    if (!currentCell) return;
-    if (currentCell.address.startsWith("Name: ")) return;
+    if (!effectiveCell) return;
+    if (effectiveCell.address.startsWith("Name: ")) return;
     try {
       await Excel.run(async (context) => {
-        const range = await navigateToRange(context, currentCell.address);
+        const range = await navigateToRange(context, effectiveCell.address);
         range.select();
         await context.sync();
       });
@@ -414,6 +519,84 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
       console.error("selectCurrentCell error:", error);
     }
   };
+
+  const selectTargetCell = async (address: string) => {
+    try {
+      await Excel.run(async (context) => {
+        const range = await navigateToRange(context, address);
+        range.select();
+
+        range.load("address, formulas, values");
+        await context.sync();
+
+        setActiveTarget({
+          address: range.address,
+          formula: String(range.formulas[0][0] || ""),
+          value: range.values[0][0],
+        });
+      });
+    } catch (error) {
+      console.error("selectTargetCell error:", error);
+    }
+  };
+
+  // Excel selection change listener to update activeTarget (when not editing)
+  useEffect(() => {
+    if (editor.isEditing || !currentCell || currentCell.address.startsWith("Name: ")) {
+      return () => {};
+    }
+
+    let eventResult: OfficeExtension.EventHandlerResult<Excel.SelectionChangedEventArgs>;
+
+    const handleSelectionChange = async () => {
+      try {
+        await Excel.run(async (context) => {
+          const selectedRange = context.workbook.getSelectedRange();
+          const currentCellRange = getRangeWithoutActivation(context, currentCell.address);
+
+          const intersection = selectedRange.getIntersectionOrNullObject(currentCellRange);
+          intersection.load("address, isNullObject");
+          await context.sync();
+
+          if (!intersection.isNullObject) {
+            const targetCell = intersection.getCell(0, 0);
+            targetCell.load("address, formulas, values");
+            await context.sync();
+
+            setActiveTarget({
+              address: targetCell.address,
+              formula: String(targetCell.formulas[0][0] || ""),
+              value: targetCell.values[0][0],
+            });
+          }
+        });
+      } catch (err) {
+        console.error("Error handling auditing selection change:", err);
+      }
+    };
+
+    const registerListener = async () => {
+      try {
+        await Excel.run(async (context) => {
+          eventResult = context.workbook.onSelectionChanged.add(handleSelectionChange);
+          await context.sync();
+        });
+      } catch (err) {
+        console.error("Error registering selection listener:", err);
+      }
+    };
+
+    registerListener();
+
+    return () => {
+      if (eventResult) {
+        Excel.run(eventResult.context, async (context) => {
+          eventResult.remove();
+          await context.sync();
+        }).catch((err) => console.error("Error removing selection listener:", err));
+      }
+    };
+  }, [editor.isEditing, currentCell?.address]);
 
   const moveLeft = () => {
     if (activeIndex > 0) {
@@ -435,6 +618,9 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
   return {
     allCells,
     currentCell,
+    activeTarget,
+    rangeCells,
+    selectTargetCell,
     formulaTokens,
     selectableTokens,
     activeIndex,
@@ -456,5 +642,6 @@ export const useFormulaAuditor = (): FormulaAuditorState => {
         setActiveIndex(idx);
       }
     },
+    ...editor,
   };
 };
